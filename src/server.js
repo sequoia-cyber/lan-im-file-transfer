@@ -1,650 +1,714 @@
-import crypto from 'node:crypto';
-import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import fs from 'node:fs';
 import path from 'node:path';
-import { createReadStream, statSync } from 'node:fs';
-import { pipeline } from 'node:stream/promises';
-import { EventEmitter } from 'node:events';
-import { ensureCertificate } from './cert.js';
+import crypto from 'node:crypto';
+import { pathToFileURL } from 'node:url';
 import { loadConfig } from './config.js';
-import { Discovery } from './discovery.js';
+import { loadIdentity, updateIdentityName } from './identity.js';
 import { Store } from './store.js';
+import { ensureCertificate } from './cert.js';
+import { Discovery } from './discovery.js';
+import { localAddresses } from './network.js';
 import {
-  MIME_BY_EXT,
-  formatBytes,
-  normalizeBaseUrl,
-  readBody,
-  readJson,
-  safeFilename,
-  sendError,
-  sendJson,
-  uniqueFilename,
+  readBody, readJson, sendJson, sendError, normalizeBaseUrl,
+  httpsRequest, safeFilename, MIME_BY_EXT,
 } from './http-utils.js';
 import {
-  acceptIncoming,
-  createIncomingOffer,
-  createTransferMessage,
-  declineIncoming,
-  cancelIncoming,
-  computeTotalChunks,
-  receiveChunk,
-  transferFileView,
+  createIncomingOffer, acceptIncoming, declineIncoming, cancelIncoming,
+  receiveChunk, transferFileView, createTransferMessage, computeTotalChunks,
 } from './transfers.js';
 
-const PUBLIC_DIR = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', 'public');
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const MIME = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.webmanifest': 'application/manifest+json; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.ico': 'image/x-icon',
-  '.txt': 'text/plain; charset=utf-8',
-};
+export function createApp(config, identity, store, logger = console) {
+  const devices = new Map();
+  const sseClients = new Set();
+  const publicDir = path.join(config.root, 'public');
 
-export class LanChatServer extends EventEmitter {
-  constructor(options = {}) {
-    super();
-    this.config = options.config || loadConfig(options.env);
-    this.identity = options.identity;
-    if (!this.identity) throw new Error('identity 必须提供');
-    this.store = options.store || new Store(this.config.dataDir);
-    this.discovery = new Discovery({ config: this.config, identity: this.identity });
-    this.peers = new Map();
-    this.outgoing = new Map();
-    this.httpsServer = null;
-    this.httpServer = null;
-    this.startedAt = null;
-    this.discovery.on('device', (event) => this.handleDiscovery(event));
-  }
-
-  get deviceInfo() {
+  function infoPayload() {
     return {
-      id: this.identity.id,
-      name: this.identity.name,
-      addresses: this.discovery ? undefined : [],
-      httpPort: this.config.port,
-      httpsPort: this.config.tlsPort,
-      udpPort: this.config.udpPort,
+      id: identity.id,
+      name: identity.name,
+      port: config.tlsPort,
+      addresses: localAddresses(),
       version: '0.1.0',
     };
   }
 
-  start() {
-    const cert = ensureCertificate(this.config);
-    this.httpsServer = https.createServer(cert, (req, res) => this.handleHttps(req, res));
-    this.httpServer = http.createServer((req, res) => this.handleLocalHttp(req, res));
-
-    return new Promise((resolve, reject) => {
-      this.httpsServer.once('error', reject);
-      this.httpServer.once('error', reject);
-      this.httpsServer.listen(this.config.tlsPort, this.config.host, () => {
-        this.httpServer.listen(this.config.port, '127.0.0.1', () => {
-          this.startedAt = new Date().toISOString();
-          this.discovery.start();
-          resolve(this.status());
-        });
-      });
-    });
-  }
-
-  async stop() {
-    this.discovery.stop();
-    await Promise.all([
-      new Promise((resolve) => this.httpsServer?.close(resolve)),
-      new Promise((resolve) => this.httpServer?.close(resolve)),
-    ]);
-    this.httpsServer = null;
-    this.httpServer = null;
-  }
-
-  status() {
+  function publicDevice(device) {
     return {
-      ok: true,
-      startedAt: this.startedAt,
-      device: {
-        id: this.identity.id,
-        name: this.identity.name,
-        httpPort: this.config.port,
-        httpsPort: this.config.tlsPort,
-        udpPort: this.config.udpPort,
-        addresses: [...new Set([
-          ...this.peers.values().flatMap((peer) => peer.addresses || []),
-        ])],
-      },
-      localAddresses: this.discovery ? this.getLocalAddresses() : [],
-      settings: this.store.settings,
-      counts: {
-        messages: this.store.messages.length,
-        transfers: this.store.transfers.length,
-        peers: this.peers.size,
-      },
-    };
-  }
-
-  getLocalAddresses() {
-    try {
-      const { localInterfaces } = await import('./network.js');
-      return localInterfaces();
-    } catch {
-      return [];
-    }
-  }
-
-  handleDiscovery(event) {
-    const { device, sourceAddress } = event;
-    if (!device?.id || device.id === this.identity.id) return;
-    const addresses = [...new Set([...(device.addresses || []), sourceAddress].filter(Boolean))];
-    const existing = this.peers.get(device.id);
-    const peer = {
       id: device.id,
-      name: device.name || '未知设备',
-      port: device.port || this.config.tlsPort,
+      name: device.name,
+      port: device.port,
+      addresses: device.addresses,
+      baseUrl: device.baseUrl,
+      source: device.source,
+      online: device.online,
+      lastSeen: device.lastSeen,
+    };
+  }
+
+  function upsertDevice(device, sourceAddress) {
+    if (!device?.id) return null;
+    const existing = devices.get(device.id) || {};
+    const addresses = Array.isArray(device.addresses) ? device.addresses : [];
+    const fallbackIp = sourceAddress && !sourceAddress.includes(':') ? sourceAddress : (addresses[0] || null);
+    const baseUrl = existing.baseUrl || (fallbackIp ? `https://${fallbackIp}:${device.port || config.tlsPort}` : null);
+    const updated = {
+      id: device.id,
+      name: device.name || existing.name || '未知设备',
+      port: device.port || existing.port || config.tlsPort,
       addresses,
-      sourceAddress,
-      lastSeen: new Date().toISOString(),
+      baseUrl,
+      source: existing.source || 'udp',
       online: true,
-      version: device.version || 'unknown',
-      manual: existing?.manual || false,
-    };
-    this.peers.set(device.id, peer);
-    this.emit('peer', peer);
-  }
-
-  upsertManualPeer(input) {
-    const id = input.id || crypto.randomUUID();
-    const addresses = [...new Set((input.addresses || [input.address]).filter(Boolean))];
-    const peer = {
-      id,
-      name: input.name || '手动添加的设备',
-      port: Number(input.port) || this.config.tlsPort,
-      addresses,
-      sourceAddress: addresses[0],
       lastSeen: new Date().toISOString(),
-      online: true,
-      version: 'manual',
-      manual: true,
     };
-    this.peers.set(id, peer);
-    this.emit('peer', peer);
-    return peer;
+    devices.set(device.id, updated);
+    broadcastState();
+    return updated;
   }
 
-  async handleLocalHttp(req, res) {
-    try {
-      const url = new URL(req.url, 'http://127.0.0.1');
-      if (req.method === 'GET' && url.pathname === '/api/status') {
-        return sendJson(res, 200, this.status());
-      }
-      if (req.method === 'GET' && url.pathname === '/api/peers') {
-        return sendJson(res, 200, { peers: [...this.peers.values()] });
-      }
-      if (req.method === 'GET' && url.pathname === '/api/messages') {
-        return sendJson(res, 200, { messages: this.store.messages });
-      }
-      if (req.method === 'GET' && url.pathname === '/api/transfers') {
-        return sendJson(res, 200, { transfers: this.store.transfers.map(transferFileView) });
-      }
-      if (req.method === 'GET' && url.pathname === '/api/settings') {
-        return sendJson(res, 200, { settings: this.store.settings });
-      }
-      if (req.method === 'POST' && url.pathname === '/api/peers') {
-        const body = await readJson(req);
-        if (!body.address) return sendError(res, 400, '请填写设备 IP 或地址');
-        const normalized = normalizeBaseUrl(body.address, this.config.tlsPort);
-        const peer = this.upsertManualPeer({
-          id: body.id,
-          name: body.name,
-          address: new URL(normalized).hostname,
-          addresses: [new URL(normalized).hostname],
-          port: body.port || new URL(normalized).port || this.config.tlsPort,
-        });
-        return sendJson(res, 200, { ok: true, peer });
-      }
-      if (req.method === 'POST' && url.pathname === '/api/settings') {
-        const body = await readJson(req);
-        const settings = this.store.updateSettings({
-          autoSave: Boolean(body.autoSave),
-        });
-        return sendJson(res, 200, { ok: true, settings });
-      }
-      if (req.method === 'POST' && url.pathname === '/api/messages') {
-        const body = await readJson(req);
-        return this.sendTextFromLocal(body, res);
-      }
-      if (req.method === 'POST' && url.pathname === '/api/files') {
-        return this.uploadFileFromLocal(req, res);
-      }
-      if (req.method === 'POST' && url.pathname.startsWith('/api/transfers/')) {
-        return this.handleTransferAction(req, res, url);
-      }
-      if (req.method === 'GET' && url.pathname.startsWith('/api/files/')) {
-        return this.handleFileContent(req, res, url);
-      }
-      if (req.method === 'GET') return this.serveStatic(url.pathname, res);
-      return sendError(res, 405, '方法不允许');
-    } catch (error) {
-      return sendError(res, error.statusCode || 500, error.message);
+  function networkStatus() {
+    const online = [...devices.values()].filter((item) => item.online);
+    if (!online.length) {
+      return { mode: 'standalone', label: '未发现设备 · 可手动输入 IP 连接', onlineCount: 0 };
     }
-  }
-
-  async handleHttps(req, res) {
-    try {
-      const url = new URL(req.url, 'https://lan-chat.local');
-      if (req.method === 'GET' && url.pathname === '/api/hello') {
-        return sendJson(res, 200, { ok: true, device: this.deviceInfo, serverTime: new Date().toISOString() });
-      }
-      if (req.method === 'POST' && url.pathname === '/api/messages') {
-        const body = await readJson(req);
-        return this.receiveRemoteMessage(body, res);
-      }
-      if (req.method === 'POST' && url.pathname === '/api/files/offer') {
-        const body = await readJson(req, 8 * 1024 * 1024);
-        return this.receiveFileOffer(body, res);
-      }
-      if (req.method === 'POST' && url.pathname.startsWith('/api/files/')) {
-        return this.receiveChunk(req, res, url);
-      }
-      if (req.method === 'POST' && url.pathname.startsWith('/api/transfers/')) {
-        return this.handleRemoteTransferAction(req, res, url);
-      }
-      return sendError(res, 404, '接口不存在');
-    } catch (error) {
-      return sendError(res, error.statusCode || 500, error.message);
-    }
-  }
-
-  async sendTextFromLocal(body, res) {
-    const peer = this.resolvePeer(body.targetId, body.targetAddress);
-    if (!peer) return sendError(res, 404, '目标设备不在线，请先发现或手动添加');
-    const text = String(body.text || '').trim();
-    if (!text) return sendError(res, 400, '消息不能为空');
-    const message = {
-      id: crypto.randomUUID(),
-      conversationId: peer.id,
-      senderId: this.identity.id,
-      senderName: this.identity.name,
-      direction: 'outgoing',
-      type: 'text',
-      text,
-      createdAt: new Date().toISOString(),
-      status: 'sending',
+    return {
+      mode: 'lan',
+      label: `局域网直连 · ${online.length} 台设备在线`,
+      onlineCount: online.length,
     };
-    this.store.addMessage(message);
-    try {
-      await this.postToPeer(peer, '/api/messages', {
-        type: 'text',
-        sender: this.deviceInfo,
-        text,
-        sentAt: message.createdAt,
-      });
-      this.store.updateMessage(message.id, { status: 'sent' });
-      return sendJson(res, 200, { ok: true, message: this.store.messages.find((m) => m.id === message.id) });
-    } catch (error) {
-      this.store.updateMessage(message.id, { status: 'failed', error: error.message });
-      return sendError(res, 502, `发送失败：${error.message}`);
-    }
   }
 
-  async uploadFileFromLocal(req, res) {
-    const contentType = req.headers['content-type'] || '';
-    if (!contentType.includes('multipart/form-data')) {
-      return sendError(res, 400, '请使用 multipart/form-data 上传文件');
-    }
-    const boundary = this.getBoundary(contentType);
-    if (!boundary) return sendError(res, 400, '缺少 multipart boundary');
-    const body = await readBody(req, { limit: 20 * 1024 * 1024 * 1024 });
-    const parts = this.parseMultipart(body, boundary);
-    const fields = {};
-    let filePart = null;
-    for (const part of parts) {
-      if (part.filename) filePart = part;
-      else fields[part.name] = part.content.toString('utf8');
-    }
-    if (!filePart) return sendError(res, 400, '未找到文件');
-    const peer = this.resolvePeer(fields.targetId, fields.targetAddress);
-    if (!peer) return sendError(res, 404, '目标设备不在线，请先发现或手动添加');
-
-    const kind = fields.kind || this.guessKind(filePart.filename, filePart.contentType);
-    const size = filePart.content.length;
-    const totalChunks = computeTotalChunks(size, this.config.chunkSize);
-    const transferId = crypto.randomUUID();
-    const now = new Date().toISOString();
-    const message = createTransferMessage(this.store, {
-      conversationId: peer.id,
-      senderId: this.identity.id,
-      senderName: this.identity.name,
-      direction: 'outgoing',
-      kind,
-      transferId,
-      file: {
-        name: filePart.filename,
-        size,
-        mime: filePart.contentType || 'application/octet-stream',
-        duration: fields.duration ? Number(fields.duration) : null,
-        status: 'sending',
+  function snapshot() {
+    return {
+      device: { ...infoPayload(), uiPort: config.port, tlsPort: config.tlsPort },
+      devices: [...devices.values()].map(publicDevice),
+      messages: store.messages,
+      transfers: store.transfers.map(transferFileView),
+      settings: store.settings,
+      network: networkStatus(),
+      config: {
+        chunkSize: config.chunkSize,
+        udpPort: config.udpPort,
+        tlsPort: config.tlsPort,
       },
-      now,
-    });
-    const transfer = {
-      id: transferId,
-      direction: 'outgoing',
-      targetId: peer.id,
-      targetName: peer.name,
-      name: safeFilename(filePart.filename),
-      size,
-      mime: filePart.contentType || 'application/octet-stream',
-      kind,
-      duration: fields.duration ? Number(fields.duration) : null,
-      totalChunks,
-      chunkSize: this.config.chunkSize,
-      status: 'sending',
-      bytesSent: 0,
-      createdAt: now,
-      updatedAt: now,
-      messageId: message.id,
     };
-    this.store.addTransfer(transfer);
+  }
 
-    try {
-      await this.postToPeer(peer, '/api/files/offer', {
-        transferId,
-        sender: this.deviceInfo,
-        file: {
-          name: transfer.name,
-          size,
-          mime: transfer.mime,
-          kind,
-          duration: transfer.duration,
-          totalChunks,
-          chunkSize: this.config.chunkSize,
-        },
-      });
-
-      for (let index = 0; index < totalChunks; index += 1) {
-        const start = index * this.config.chunkSize;
-        const chunk = filePart.content.subarray(start, Math.min(size, start + this.config.chunkSize));
-        await this.postChunk(peer, transferId, index, chunk);
-        transfer.bytesSent = Math.min(size, start + chunk.length);
-        this.store.updateTransfer(transferId, { bytesSent: transfer.bytesSent, updatedAt: new Date().toISOString() });
-        this.store.updateMessage(message.id, {
-          file: { ...transferFileView(this.store.getTransfer(transferId)), status: 'sending' },
-        });
-      }
-
-      this.store.updateTransfer(transferId, { status: 'completed', updatedAt: new Date().toISOString() });
-      this.store.updateMessage(message.id, {
-        file: { ...transferFileView(this.store.getTransfer(transferId)), status: 'completed' },
-      });
-      return sendJson(res, 200, { ok: true, transferId, messageId: message.id });
-    } catch (error) {
-      this.store.updateTransfer(transferId, { status: 'failed', error: error.message });
-      this.store.updateMessage(message.id, {
-        file: { ...transferFileView(this.store.getTransfer(transferId)), status: 'failed', error: error.message },
-      });
-      return sendError(res, 502, `文件发送失败：${error.message}`);
+  function broadcast(event, data) {
+    const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const client of sseClients) {
+      try { client.write(payload); } catch { /* 客户端已断开 */ }
     }
   }
 
-  async receiveRemoteMessage(body, res) {
-    const sender = body.sender || {};
-    if (!sender.id) return sendError(res, 400, '缺少发送方信息');
-    this.rememberSender(sender);
-    if (body.type === 'text') {
+  function broadcastState() {
+    broadcast('state', snapshot());
+  }
+
+  store.on('change', () => broadcastState());
+
+  function findTarget(targetId) {
+    return devices.get(targetId) || null;
+  }
+
+  async function handleTextMessage(req, res) {
+    const body = await readJson(req);
+    const senderHeaderId = req.headers['x-device-id'];
+
+    // 远端设备发来的消息。
+    if (!body.targetId) {
+      const sender = body.sender || { id: senderHeaderId, name: '未知设备' };
+      upsertDevice(sender, req.socket.remoteAddress);
       const message = {
         id: crypto.randomUUID(),
         conversationId: sender.id,
         senderId: sender.id,
-        senderName: sender.name || '未知设备',
+        senderName: sender.name,
         direction: 'incoming',
         type: 'text',
         text: String(body.text || ''),
-        createdAt: body.sentAt || new Date().toISOString(),
         status: 'received',
+        createdAt: new Date().toISOString(),
       };
-      this.store.addMessage(message);
-      return sendJson(res, 200, { ok: true });
+      store.addMessage(message);
+      sendJson(res, 200, { ok: true, message });
+      return;
     }
-    return sendError(res, 400, '暂不支持的消息类型');
+
+    const target = findTarget(body.targetId);
+    if (!target?.baseUrl) {
+      sendError(res, 404, '目标设备不在线或缺少连接地址');
+      return;
+    }
+
+    const message = {
+      id: crypto.randomUUID(),
+      conversationId: target.id,
+      senderId: identity.id,
+      senderName: identity.name,
+      direction: 'outgoing',
+      type: 'text',
+      text: String(body.text || ''),
+      status: 'sending',
+      createdAt: new Date().toISOString(),
+    };
+    store.addMessage(message);
+
+    try {
+      const response = await httpsRequest(target.baseUrl, 'POST', '/api/messages', {
+        body: JSON.stringify({ text: message.text, sender: infoPayload() }),
+        headers: { 'x-device-id': identity.id },
+        timeoutMs: config.requestTimeoutMs,
+      });
+      if (response.status >= 400) {
+        throw new Error(response.json?.error || `远端返回 ${response.status}`);
+      }
+      store.updateMessage(message.id, { status: 'sent' });
+      sendJson(res, 200, { ok: true, message: store.messages.find((item) => item.id === message.id) });
+    } catch (error) {
+      store.updateMessage(message.id, { status: 'failed', error: error.message });
+      sendError(res, 502, `消息发送失败: ${error.message}`);
+    }
   }
 
-  async receiveFileOffer(body, res) {
-    const sender = body.sender || {};
+  function startAcceptancePolling(transferId, target) {
+    const startedAt = Date.now();
+    const timer = setInterval(async () => {
+      const transfer = store.getTransfer(transferId);
+      if (!transfer || ['completed', 'declined', 'cancelled', 'error'].includes(transfer.status)) {
+        clearInterval(timer);
+        return;
+      }
+      if (Date.now() - startedAt > 5 * 60 * 1000) {
+        clearInterval(timer);
+        store.updateTransfer(transferId, { status: 'error', error: '等待对方确认超时' });
+        return;
+      }
+      try {
+        const response = await httpsRequest(target.baseUrl, 'GET', `/api/files/${transferId}/status`, {
+          headers: { 'x-device-id': identity.id },
+          timeoutMs: 5000,
+        });
+        if (response.status !== 200) return;
+        const remote = response.json || {};
+        if (['accepted', 'downloading', 'assembling', 'completed'].includes(remote.status)) {
+          clearInterval(timer);
+          store.updateTransfer(transferId, { status: remote.status === 'completed' ? 'completed' : 'accepted' });
+        } else if (['declined', 'cancelled', 'error'].includes(remote.status)) {
+          clearInterval(timer);
+          store.updateTransfer(transferId, { status: remote.status, error: remote.error || '对方拒绝或取消了传输' });
+        }
+      } catch {
+        // 轮询失败不立即终止，下一轮继续。
+      }
+    }, 1000);
+  }
+
+  async function handleOutgoingPrepare(req, res) {
+    const body = await readJson(req);
+    const target = findTarget(body.targetId);
+    if (!target?.baseUrl) {
+      sendError(res, 404, '目标设备不在线或缺少连接地址');
+      return;
+    }
     const file = body.file || {};
-    if (!sender.id || !file.name || !file.size) return sendError(res, 400, '文件要约不完整');
-    this.rememberSender(sender);
-    const transfer = createIncomingOffer(this.store, this.config, {
+    if (!file.name || !file.size) {
+      sendError(res, 400, '文件元数据不完整');
+      return;
+    }
+
+    const id = file.transferId || crypto.randomUUID();
+    const now = new Date().toISOString();
+    const totalChunks = Number(file.totalChunks) || computeTotalChunks(file.size, config.chunkSize);
+    const transfer = {
+      id,
+      direction: 'outgoing',
+      targetId: target.id,
+      targetName: target.name,
+      targetBaseUrl: target.baseUrl,
+      name: safeFilename(file.name),
+      size: Number(file.size),
+      mime: file.mime || 'application/octet-stream',
+      kind: file.kind || 'file',
+      duration: file.duration || null,
+      totalChunks,
+      chunkSize: Number(file.chunkSize) || config.chunkSize,
+      status: 'pending',
+      bytesSent: 0,
+      receivedChunks: [],
+      chunkSizes: {},
+      createdAt: now,
+      updatedAt: now,
+      savedPath: null,
+      savedName: null,
+      error: null,
+    };
+
+    const message = createTransferMessage(store, {
+      conversationId: target.id,
+      senderId: identity.id,
+      senderName: identity.name,
+      direction: 'outgoing',
+      kind: transfer.kind,
+      file: { ...transfer, status: 'pending' },
+      transferId: id,
+      now,
+    });
+    transfer.messageId = message.id;
+    store.addTransfer(transfer);
+
+    try {
+      const response = await httpsRequest(target.baseUrl, 'POST', '/api/files/offers', {
+        body: JSON.stringify({
+          transferId: id,
+          sender: infoPayload(),
+          file: {
+            name: transfer.name,
+            size: transfer.size,
+            mime: transfer.mime,
+            kind: transfer.kind,
+            duration: transfer.duration,
+            totalChunks,
+            chunkSize: transfer.chunkSize,
+          },
+        }),
+        headers: { 'x-device-id': identity.id },
+        timeoutMs: config.requestTimeoutMs,
+      });
+      if (response.status >= 400) {
+        throw new Error(response.json?.error || `远端返回 ${response.status}`);
+      }
+      const remote = response.json || {};
+      if (remote.status === 'accepted') {
+        store.updateTransfer(id, { status: 'accepted', updatedAt: new Date().toISOString() });
+      } else {
+        store.updateTransfer(id, { status: 'pending', updatedAt: new Date().toISOString() });
+        startAcceptancePolling(id, target);
+      }
+      sendJson(res, 200, { ok: true, transfer: transferFileView(store.getTransfer(id)) });
+    } catch (error) {
+      store.updateTransfer(id, { status: 'error', error: error.message, updatedAt: new Date().toISOString() });
+      store.updateMessage(message.id, {
+        file: { ...transferFileView(store.getTransfer(id)), status: 'error', error: error.message },
+      });
+      sendError(res, 502, `创建文件传输失败: ${error.message}`);
+    }
+  }
+
+  async function handleOutgoingChunk(req, res, id, index) {
+    const transfer = store.getTransfer(id);
+    if (!transfer || transfer.direction !== 'outgoing') {
+      sendError(res, 404, '本地传输不存在');
+      return;
+    }
+    if (transfer.status === 'pending') {
+      sendError(res, 409, '等待对方确认接收');
+      return;
+    }
+    if (!['accepted', 'uploading'].includes(transfer.status)) {
+      sendError(res, 409, `当前状态不能上传: ${transfer.status}`);
+      return;
+    }
+    if (!Number.isInteger(index) || index < 0 || index >= transfer.totalChunks) {
+      sendError(res, 400, '分块序号无效');
+      return;
+    }
+
+    const body = await readBody(req, { limit: transfer.chunkSize + 2 * 1024 * 1024 });
+    const dir = path.join(config.outgoingDir, id);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, `chunk-${String(index).padStart(8, '0')}`), body);
+
+    const target = findTarget(transfer.targetId) || { baseUrl: transfer.targetBaseUrl };
+    if (!target?.baseUrl) {
+      sendError(res, 502, '目标设备地址缺失');
+      return;
+    }
+
+    try {
+      const sha256 = crypto.createHash('sha256').update(body).digest('hex');
+      const response = await httpsRequest(target.baseUrl, 'PUT', `/api/files/${id}/chunks/${index}`, {
+        body,
+        headers: {
+          'x-device-id': identity.id,
+          'x-chunk-index': String(index),
+          'x-chunk-sha256': sha256,
+        },
+        timeoutMs: 60000,
+      });
+      if (response.status === 409) {
+        throw new Error(response.json?.error || '对方尚未接受传输');
+      }
+      if (response.status >= 400) {
+        throw new Error(response.json?.error || `远端返回 ${response.status}`);
+      }
+
+      const received = new Set(transfer.receivedChunks);
+      const chunkSizes = { ...(transfer.chunkSizes || {}) };
+      if (!received.has(index)) {
+        received.add(index);
+        chunkSizes[index] = body.length;
+      }
+      const bytesSent = [...received].reduce((sum, chunkIndex) => sum + (chunkSizes[chunkIndex] || 0), 0);
+      const remoteStatus = response.json?.status;
+      const completed = remoteStatus === 'completed' || received.size === transfer.totalChunks;
+      const updated = store.updateTransfer(id, {
+        status: completed ? 'completed' : 'uploading',
+        receivedChunks: [...received].sort((a, b) => a - b),
+        chunkSizes,
+        bytesSent: completed ? transfer.size : bytesSent,
+        completedAt: completed ? new Date().toISOString() : null,
+        updatedAt: new Date().toISOString(),
+      });
+      store.updateMessage(transfer.messageId, {
+        file: {
+          ...transferFileView(updated),
+          status: updated.status,
+          progress: updated.size ? updated.bytesSent / updated.size : 0,
+        },
+      });
+      sendJson(res, 200, { ok: true, index, bytesSent: updated.bytesSent, status: updated.status });
+    } catch (error) {
+      store.updateTransfer(id, { status: 'error', error: error.message, updatedAt: new Date().toISOString() });
+      sendError(res, 502, `分块上传失败: ${error.message}`);
+    }
+  }
+
+  async function handleIncomingOffer(req, res) {
+    const body = await readJson(req);
+    const sender = body.sender || { id: req.headers['x-device-id'], name: '未知设备' };
+    upsertDevice(sender, req.socket.remoteAddress);
+    if (!body.file?.name || !body.file?.size) {
+      sendError(res, 400, '文件元数据不完整');
+      return;
+    }
+    const transfer = createIncomingOffer(store, config, {
       transferId: body.transferId,
       sender,
-      file,
+      file: body.file,
     });
-    return sendJson(res, 200, {
+    sendJson(res, 200, {
       ok: true,
       transferId: transfer.id,
       status: transfer.status,
-      autoSave: this.store.settings.autoSave,
+      accepted: transfer.status === 'accepted',
+      chunkSize: config.chunkSize,
     });
   }
 
-  async receiveChunk(req, res, url) {
-    const match = url.pathname.match(/^\/api\/files\/([^/]+)\/chunks\/(\d+)$/);
-    if (!match) return sendError(res, 404, '分块接口不存在');
-    const [, transferId, indexText] = match;
-    const index = Number(indexText);
-    const body = await readBody(req, { limit: this.config.chunkSize + 1024 * 1024 });
-    const result = await receiveChunk(this.store, this.config, transferId, index, body);
-    return sendJson(res, 200, { ok: true, index, status: result.transfer.status });
-  }
-
-  async handleTransferAction(req, res, url) {
-    const match = url.pathname.match(/^\/api\/transfers\/([^/]+)\/(accept|decline|cancel)$/);
-    if (!match) return sendError(res, 404, '操作不存在');
-    const [, id, action] = match;
-    const transfer = this.store.getTransfer(id);
-    if (!transfer) return sendError(res, 404, '传输不存在');
-
-    if (action === 'accept') {
-      const updated = acceptIncoming(this.store, id);
-      return sendJson(res, 200, { ok: true, transfer: transferFileView(updated) });
-    }
-    if (action === 'decline') {
-      const updated = declineIncoming(this.store, this.config, id);
-      await this.notifyRemoteAction(transfer, 'decline');
-      return sendJson(res, 200, { ok: true, transfer: transferFileView(updated) });
-    }
-    const updated = cancelIncoming(this.store, this.config, id);
-    await this.notifyRemoteAction(transfer, 'cancel');
-    return sendJson(res, 200, { ok: true, transfer: transferFileView(updated) });
-  }
-
-  async handleRemoteTransferAction(req, res, url) {
-    const match = url.pathname.match(/^\/api\/transfers\/([^/]+)\/(decline|cancel|progress)$/);
-    if (!match) return sendError(res, 404, '操作不存在');
-    const [, id, action] = match;
-    const transfer = this.store.getTransfer(id);
-    if (!transfer || transfer.direction !== 'outgoing') return sendError(res, 404, '传输不存在');
-    if (action === 'decline') {
-      this.store.updateTransfer(id, { status: 'declined', error: '对方拒绝接收' });
-      this.store.updateMessage(transfer.messageId, {
-        file: { ...transferFileView(this.store.getTransfer(id)), status: 'declined' },
-      });
-    } else if (action === 'cancel') {
-      this.store.updateTransfer(id, { status: 'cancelled', error: '对方取消接收' });
-      this.store.updateMessage(transfer.messageId, {
-        file: { ...transferFileView(this.store.getTransfer(id)), status: 'cancelled' },
-      });
-    }
-    return sendJson(res, 200, { ok: true });
-  }
-
-  async notifyRemoteAction(transfer, action) {
-    if (transfer.direction !== 'incoming') return;
-    const peer = this.peers.get(transfer.senderId);
-    if (!peer) return;
-    try {
-      await this.postToPeer(peer, `/api/transfers/${transfer.id}/${action}`, {});
-    } catch {
-      // 通知失败不影响本地状态。
-    }
-  }
-
-  async handleFileContent(req, res, url) {
-    const match = url.pathname.match(/^\/api\/files\/([^/]+)\/content$/);
-    if (!match) return sendError(res, 404, '文件不存在');
-    const transfer = this.store.getTransfer(match[1]);
-    if (!transfer || transfer.direction !== 'incoming' || transfer.status !== 'completed' || !transfer.savedPath) {
-      return sendError(res, 404, '文件尚未完成');
-    }
-    if (!fs.existsSync(transfer.savedPath)) return sendError(res, 404, '文件已被移动或删除');
-    const stat = statSync(transfer.savedPath);
-    res.writeHead(200, {
-      'content-type': transfer.mime || 'application/octet-stream',
-      'content-length': stat.size,
-      'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(transfer.savedName || transfer.name)}`,
+  async function handleIncomingChunk(req, res, id, index) {
+    const body = await readBody(req, { limit: config.chunkSize + 2 * 1024 * 1024 });
+    const result = await receiveChunk(store, config, id, index, body);
+    sendJson(res, 200, {
+      ok: true,
+      index,
+      bytesReceived: result.transfer.bytesReceived,
+      complete: result.transfer.status === 'completed',
+      status: result.transfer.status,
     });
-    createReadStream(transfer.savedPath).pipe(res);
   }
 
-  resolvePeer(targetId, targetAddress) {
-    if (targetId && this.peers.has(targetId)) return this.peers.get(targetId);
-    if (targetAddress) {
-      const normalized = normalizeBaseUrl(targetAddress, this.config.tlsPort);
-      const host = new URL(normalized).hostname;
-      for (const peer of this.peers.values()) {
-        if (peer.addresses?.includes(host) || peer.sourceAddress === host) return peer;
-      }
-      return this.upsertManualPeer({
-        id: targetId || crypto.randomUUID(),
-        name: host,
-        address: host,
-        addresses: [host],
-        port: new URL(normalized).port || this.config.tlsPort,
-      });
+  function serveStatic(req, res, pathname) {
+    const publicRoot = path.resolve(publicDir);
+    const relative = pathname === '/' ? 'index.html' : decodeURIComponent(pathname.replace(/^\/+/, ''));
+    const filePath = path.resolve(publicRoot, relative);
+    if (!filePath.startsWith(`${publicRoot}${path.sep}`) && filePath !== publicRoot) {
+      sendError(res, 403, '禁止访问');
+      return;
     }
-    return null;
-  }
-
-  rememberSender(sender) {
-    const existing = this.peers.get(sender.id) || {
-      id: sender.id,
-      name: sender.name || '未知设备',
-      port: sender.port || this.config.tlsPort,
-      addresses: [],
-      lastSeen: null,
-      online: true,
-      version: sender.version || 'unknown',
-      manual: false,
-    };
-    existing.name = sender.name || existing.name;
-    existing.port = sender.port || existing.port;
-    existing.lastSeen = new Date().toISOString();
-    existing.online = true;
-    this.peers.set(sender.id, existing);
-  }
-
-  async postToPeer(peer, requestPath, body) {
-    const errors = [];
-    for (const address of peer.addresses || [peer.sourceAddress]) {
-      if (!address) continue;
-      const base = normalizeBaseUrl(`https://${address}:${peer.port || this.config.tlsPort}`, this.config.tlsPort);
-      try {
-        const { httpsRequest } = await import('./http-utils.js');
-        const result = await httpsRequest(base, 'POST', requestPath, {
-          body: JSON.stringify(body),
-          headers: { 'content-type': 'application/json' },
-          timeoutMs: this.config.requestTimeoutMs,
-        });
-        if (result.status >= 200 && result.status < 300) return result.json;
-        errors.push(`${address}: HTTP ${result.status}`);
-      } catch (error) {
-        errors.push(`${address}: ${error.message}`);
-      }
-    }
-    throw new Error(errors.join('；') || '没有可用地址');
-  }
-
-  async postChunk(peer, transferId, index, chunk) {
-    const errors = [];
-    for (const address of peer.addresses || [peer.sourceAddress]) {
-      if (!address) continue;
-      const base = normalizeBaseUrl(`https://${address}:${peer.port || this.config.tlsPort}`, this.config.tlsPort);
-      try {
-        const { httpsRequest } = await import('./http-utils.js');
-        const result = await httpsRequest(base, 'POST', `/api/files/${transferId}/chunks/${index}`, {
-          body: chunk,
-          headers: { 'content-type': 'application/octet-stream' },
-          timeoutMs: Math.max(30000, this.config.requestTimeoutMs),
-        });
-        if (result.status >= 200 && result.status < 300) return result.json;
-        errors.push(`${address}: HTTP ${result.status}`);
-      } catch (error) {
-        errors.push(`${address}: ${error.message}`);
-      }
-    }
-    throw new Error(errors.join('；') || '没有可用地址');
-  }
-
-  getBoundary(contentType) {
-    const match = contentType.match(/boundary=(?:"([^"]+)"|([^;]+))/i);
-    return match ? (match[1] || match[2]).trim() : null;
-  }
-
-  parseMultipart(buffer, boundary) {
-    const delimiter = Buffer.from(`--${boundary}`);
-    const parts = [];
-    let start = buffer.indexOf(delimiter);
-    if (start < 0) return parts;
-    start += delimiter.length;
-    while (true) {
-      if (buffer[start] === 0x2d && buffer[start + 1] === 0x2d) break;
-      if (buffer[start] === 0x0d && buffer[start + 1] === 0x0a) start += 2;
-      const next = buffer.indexOf(delimiter, start);
-      if (next < 0) break;
-      const section = buffer.subarray(start, next);
-      const headerEnd = section.indexOf(Buffer.from('\r\n\r\n'));
-      if (headerEnd >= 0) {
-        const headerText = section.subarray(0, headerEnd).toString('utf8');
-        const content = section.subarray(headerEnd + 4);
-        const disposition = /content-disposition:\s*form-data;\s*name="([^"]+)"(?:;\s*filename="([^"]*)")?/i.exec(headerText);
-        const typeMatch = /content-type:\s*([^\r\n]+)/i.exec(headerText);
-        if (disposition) {
-          parts.push({
-            name: disposition[1],
-            filename: disposition[2] || null,
-            contentType: typeMatch ? typeMatch[1].trim() : 'application/octet-stream',
-            content: content.subarray(0, content.length - 2),
-          });
-        }
-      }
-      start = next + delimiter.length;
-    }
-    return parts;
-  }
-
-  guessKind(filename, mime) {
-    if (mime.startsWith('image/') || /\.(jpe?g|png|gif|webp|bmp|svg)$/i.test(filename)) return 'image';
-    if (mime.startsWith('audio/') || /\.(mp3|m4a|aac|wav|ogg|webm)$/i.test(filename)) return 'voice';
-    return 'file';
-  }
-
-  serveStatic(requestPath, res) {
-    let relative = decodeURIComponent(requestPath.split('?')[0]);
-    if (relative === '/') relative = '/index.html';
-    const filePath = path.resolve(PUBLIC_DIR, `.${relative}`);
-    if (!filePath.startsWith(PUBLIC_DIR)) return sendError(res, 403, '禁止访问');
     if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
-      const fallback = path.join(PUBLIC_DIR, 'index.html');
-      res.writeHead(200, { 'content-type': MIME['.html'] });
-      return createReadStream(fallback).pipe(res);
+      const indexFile = path.join(publicRoot, 'index.html');
+      if (!fs.existsSync(indexFile)) {
+        sendError(res, 404, '前端未构建');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      fs.createReadStream(indexFile).pipe(res);
+      return;
     }
     const ext = path.extname(filePath).toLowerCase();
-    res.writeHead(200, { 'content-type': MIME[ext] || 'application/octet-stream' });
-    createReadStream(filePath).pipe(res);
+    res.writeHead(200, {
+      'content-type': MIME_BY_EXT[ext] || 'application/octet-stream',
+      'content-length': fs.statSync(filePath).size,
+    });
+    fs.createReadStream(filePath).pipe(res);
   }
+
+  async function handleApi(req, res, pathname) {
+    const method = req.method.toUpperCase();
+    const query = new URL(req.url, 'http://localhost').searchParams;
+
+    if (method === 'GET' && pathname === '/api/health') {
+      sendJson(res, 200, { ok: true, device: identity.id, time: new Date().toISOString() });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/info') {
+      sendJson(res, 200, infoPayload());
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/state') {
+      sendJson(res, 200, snapshot());
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/devices/manual') {
+      const body = await readJson(req);
+      const baseUrl = normalizeBaseUrl(body.address, config.tlsPort);
+      const response = await httpsRequest(baseUrl, 'GET', '/api/info', { timeoutMs: 5000 });
+      if (response.status !== 200 || !response.json?.id) {
+        throw new Error(response.json?.error || '无法连接目标设备');
+      }
+      const device = upsertDevice(response.json, new URL(baseUrl).hostname);
+      device.baseUrl = baseUrl;
+      devices.set(device.id, device);
+      broadcastState();
+      sendJson(res, 200, { ok: true, device: publicDevice(device) });
+      return;
+    }
+
+    let match = pathname.match(/^\/api\/devices\/([^/]+)$/);
+    if (method === 'DELETE' && match) {
+      devices.delete(match[1]);
+      broadcastState();
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/messages') {
+      await handleTextMessage(req, res);
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/outgoing/prepare') {
+      await handleOutgoingPrepare(req, res);
+      return;
+    }
+
+    match = pathname.match(/^\/api\/outgoing\/([^/]+)\/chunks\/(\d+)$/);
+    if (method === 'PUT' && match) {
+      await handleOutgoingChunk(req, res, match[1], Number(match[2]));
+      return;
+    }
+
+    match = pathname.match(/^\/api\/outgoing\/([^/]+)$/);
+    if (method === 'GET' && match) {
+      const transfer = store.getTransfer(match[1]);
+      if (!transfer) return sendError(res, 404, '传输不存在');
+      sendJson(res, 200, transferFileView(transfer));
+      return;
+    }
+    match = pathname.match(/^\/api\/outgoing\/([^/]+)\/cancel$/);
+    if (method === 'POST' && match) {
+      const transfer = store.getTransfer(match[1]);
+      if (!transfer) return sendError(res, 404, '传输不存在');
+      fs.rmSync(path.join(config.outgoingDir, transfer.id), { recursive: true, force: true });
+      store.updateTransfer(transfer.id, { status: 'cancelled', updatedAt: new Date().toISOString() });
+      if (transfer.targetBaseUrl) {
+        httpsRequest(transfer.targetBaseUrl, 'POST', `/api/files/${transfer.id}/cancel`, {
+          body: '{}', headers: { 'x-device-id': identity.id }, timeoutMs: 3000,
+        }).catch(() => {});
+      }
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/files/offers') {
+      await handleIncomingOffer(req, res);
+      return;
+    }
+
+    match = pathname.match(/^\/api\/files\/([^/]+)\/chunks\/(\d+)$/);
+    if (method === 'PUT' && match) {
+      await handleIncomingChunk(req, res, match[1], Number(match[2]));
+      return;
+    }
+
+    match = pathname.match(/^\/api\/files\/([^/]+)\/status$/);
+    if (method === 'GET' && match) {
+      const transfer = store.getTransfer(match[1]);
+      if (!transfer) return sendError(res, 404, '传输不存在');
+      sendJson(res, 200, transferFileView(transfer));
+      return;
+    }
+
+    match = pathname.match(/^\/api\/files\/([^/]+)\/(accept|decline|cancel)$/);
+    if (method === 'POST' && match) {
+      const [, id, action] = match;
+      if (action === 'accept') acceptIncoming(store, id);
+      if (action === 'decline') declineIncoming(store, config, id);
+      if (action === 'cancel') cancelIncoming(store, config, id);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    match = pathname.match(/^\/api\/files\/([^/]+)\/content$/);
+    if (method === 'GET' && match) {
+      const transfer = store.getTransfer(match[1]);
+      if (!transfer || transfer.status !== 'completed' || !transfer.savedPath || !fs.existsSync(transfer.savedPath)) {
+        sendError(res, 404, '文件尚未准备好');
+        return;
+      }
+      const stat = fs.statSync(transfer.savedPath);
+      res.writeHead(200, {
+        'content-type': transfer.mime || 'application/octet-stream',
+        'content-length': stat.size,
+        'content-disposition': `${query.get('download') === '1' ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(transfer.savedName || transfer.name)}`,
+      });
+      fs.createReadStream(transfer.savedPath).pipe(res);
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/settings') {
+      const body = await readJson(req);
+      if (typeof body.autoSave === 'boolean') store.updateSettings({ autoSave: body.autoSave });
+      if (typeof body.deviceName === 'string' && body.deviceName.trim()) {
+        updateIdentityName(config.dataDir, identity, body.deviceName);
+      }
+      broadcastState();
+      sendJson(res, 200, { ok: true, settings: store.settings, device: infoPayload() });
+      return;
+    }
+
+    sendError(res, 404, '接口不存在');
+  }
+
+  async function router(req, res) {
+    try {
+      const url = new URL(req.url, 'http://localhost');
+      const pathname = url.pathname;
+
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,X-Device-Id,X-Chunk-Index,X-Chunk-Sha256');
+      res.setHeader('Access-Control-Max-Age', '86400');
+
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+
+      if (pathname === '/api/events' && req.method === 'GET') {
+        res.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache',
+          connection: 'keep-alive',
+          'x-accel-buffering': 'no',
+        });
+        res.write(`event: state\ndata: ${JSON.stringify(snapshot())}\n\n`);
+        sseClients.add(res);
+        req.on('close', () => sseClients.delete(res));
+        return;
+      }
+
+      if (pathname.startsWith('/api/')) {
+        await handleApi(req, res, pathname);
+        return;
+      }
+
+      if (req.method === 'GET' || req.method === 'HEAD') {
+        serveStatic(req, res, pathname);
+        return;
+      }
+
+      sendError(res, 405, '方法不允许');
+    } catch (error) {
+      logger.error?.(error);
+      if (!res.headersSent) {
+        sendError(res, error.statusCode || 500, error.message || '服务器内部错误');
+      } else {
+        res.end();
+      }
+    }
+  }
+
+  const httpServer = http.createServer(router);
+  const httpsServer = https.createServer(ensureCertificate(config), router);
+  let discovery = null;
+  let cleanupTimer = null;
+
+  function start() {
+    return new Promise((resolve, reject) => {
+      httpServer.once('error', reject);
+      httpsServer.once('error', reject);
+      httpServer.listen(config.port, '127.0.0.1', () => {
+        httpsServer.listen(config.tlsPort, config.host, () => {
+          cleanupTimer = setInterval(() => {
+            const now = Date.now();
+            let changed = false;
+            for (const device of devices.values()) {
+              if (device.online && now - new Date(device.lastSeen).getTime() > 15000) {
+                device.online = false;
+                changed = true;
+              }
+            }
+            if (changed) broadcastState();
+          }, 5000);
+          resolve();
+        });
+      });
+    });
+  }
+
+  function attachDiscovery() {
+    if (!config.discoveryEnabled) return;
+    discovery = new Discovery({ config, identity, logger });
+    discovery.on('device', ({ device, sourceAddress }) => upsertDevice(device, sourceAddress));
+    discovery.start();
+  }
+
+  async function stop() {
+    if (cleanupTimer) clearInterval(cleanupTimer);
+    discovery?.stop();
+    await new Promise((resolve) => {
+      httpServer.close(resolve);
+      httpServer.closeAllConnections?.();
+    });
+    await new Promise((resolve) => {
+      httpsServer.close(resolve);
+      httpsServer.closeAllConnections?.();
+    });
+  }
+
+  return {
+    start, stop, attachDiscovery, router,
+    get devices() { return devices; },
+    snapshot,
+  };
 }
 
-export { formatBytes };
+export async function startServer() {
+  const config = loadConfig();
+  const identity = loadIdentity(config.dataDir, config.deviceName);
+  const store = new Store(config.dataDir);
+  const app = createApp(config, identity, store);
+  try {
+    await app.start();
+    app.attachDiscovery();
+  } catch (error) {
+    await app.stop().catch(() => {});
+    throw error;
+  }
+  app.config = config;
+
+  console.log(`[lan-chat] 设备名称: ${identity.name} (${identity.id})`);
+  console.log(`[lan-chat] 本地界面: http://127.0.0.1:${config.port}`);
+  console.log(`[lan-chat] 设备间 HTTPS: https://<本机IP>:${config.tlsPort}`);
+  console.log(`[lan-chat] UDP 发现端口: ${config.udpPort}`);
+  if (!config.discoveryEnabled) console.log('[lan-chat] 自动发现已禁用');
+
+  return app;
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+  startServer().catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
+}
