@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: windows-build-${github.ref}
+  group: windows-build-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -20,7 +20,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 20
-          cache: npm
       - name: Install dependencies
         run: npm install
       - name: Generate icons
@@ -30,18 +29,18 @@ jobs:
       - name: Build Windows NSIS and portable executables
         run: npm run dist:win
       - name: Upload NSIS installer
-        if: always()
+        if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: LanChat-NSIS-${github.run_number}
+          name: LanChat-NSIS-${{ github.run_number }}
           path: dist/LanChat-Setup-*.exe
           if-no-files-found: error
           retention-days: 30
       - name: Upload portable executable
-        if: always()
+        if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: LanChat-Portable-${github.run_number}
+          name: LanChat-Portable-${{ github.run_number }}
           path: dist/LanChat-Portable-*.exe
           if-no-files-found: error
           retention-days: 30
