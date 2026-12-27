@@ -330,11 +330,24 @@ android/app/build/outputs/apk/debug/app-debug.apk
   - 分别上传 `dist/LanChat-Setup-*.exe` 为 `LanChat-NSIS-<run_number>`、`dist/LanChat-Portable-*.exe` 为 `LanChat-Portable-<run_number>` artifact；失败时上传构建诊断 artifact。
 - `.github/workflows/android-build.yml`
   - 运行在 `ubuntu-latest`；
-  - 配置 Node 22、JDK 17、Android SDK 35 和 Gradle 缓存；
+  - 配置 Node 22、JDK 21、Android SDK 35 和 Gradle 缓存；
   - 执行语法检查、紧凑冒烟测试、`cap add android`、权限准备、`cap sync` 和 `:app:assembleDebug`；
   - 上传 `android/app/build/outputs/apk/debug/app-debug.apk` 为 `LanChat-Android-debug-<run_number>` artifact。
 
 在 GitHub 仓库的 **Actions** 页面选择对应 workflow，或推送 `main` 分支即可触发。Windows 分别上传 NSIS 安装包和 portable 可执行文件，Android 上传 debug APK；Artifact 保留 30 天，具体以仓库设置为准。
+
+
+### 7.1 最近一次已验证产物
+
+提交 `dd051eabcf43aa51fa8e5790ba4e38530a73fb76`（Actions #31）已实际构建成功：
+
+| 平台 | Actions 运行 | Artifact | 大小 / 校验 |
+|---|---|---|---|
+| Windows NSIS | [52050580448](https://github.com/sequoia-cyber/lan-im-file-transfer/actions/runs/52050580448) | [`LanChat-NSIS-31`](https://github.com/sequoia-cyber/lan-im-file-transfer/actions/runs/52050580448/artifacts/17951219458) | 116 MB；artifact ZIP SHA-256 `da0b292240e2065e0a7983d785f9457aac2d804b10b7f66ae9956a79ebd5ff6b` |
+| Windows portable | [52050580448](https://github.com/sequoia-cyber/lan-im-file-transfer/actions/runs/52050580448) | [`LanChat-Portable-31`](https://github.com/sequoia-cyber/lan-im-file-transfer/actions/runs/52050580448/artifacts/17952765271) | 106 MB；artifact ZIP SHA-256 `26597345b58ce1f1abcb6abc30cb026315ef2d5129737c9a87070ce7ac4afe84` |
+| Android debug APK | [52050580432](https://github.com/sequoia-cyber/lan-im-file-transfer/actions/runs/52050580432) | [`LanChat-Android-debug-31`](https://github.com/sequoia-cyber/lan-im-file-transfer/actions/runs/52050580432/artifacts/17951793930) | ZIP 3.57 MB；ZIP SHA-256 `08da6e6ef6709c2f2f7369da888900f182b876e956ab918627e57ff890d936a8`；解压后 `app-debug.apk` 为 4,125,581 字节，APK SHA-256 `a534392b1940c150db88ba04592fd13f4886a610751edcf968715b46989a29de` |
+
+下载方式：打开对应 Actions run 页面，在 **Artifacts** 区域下载；也可直接打开上表的 artifact 链接。Artifact 由 GitHub 保留 30 天。Windows exe 未做代码签名，Android APK 使用 debug 密钥签名，均不是正式发布产物。
 
 ## 8. 已执行的验证
 
@@ -372,15 +385,9 @@ smoke test passed: 文本、文件分块、手动确认、断点续传、SHA-256
 - `npx cap sync android` 成功同步 Web 资源；
 - Windows 打包过程中成功生成 `dist/win-unpacked/局域网通信台.exe`（PE32+ x64）和 NSIS 中间包。
 
-当前 Linux 环境缺少 Wine，NSIS 安装包和 portable 目标在打包末尾失败：
+GitHub Actions 已在 Windows runner 上实际完成 NSIS 与 portable 构建，并在 Ubuntu runner 上实际完成 Android debug APK 构建；最近成功结果见 [7.1 节](#71-最近一次已验证产物)。这些产物来自 CI，不代表已进行代码签名、Release 发布或正式分发。
 
-```text
-wine process failed ENOENT
-```
-
-因此**不能把 Linux 上的 `dist/LanChat-Setup-0.1.0.exe` 视为完整可分发安装包**；该文件是失败过程中的残留产物。完整 NSIS/portable exe 应在 Windows runner、Windows 本机或安装 Wine 的 Linux 环境中生成。
-
-当前 Linux 环境默认使用 JDK 11，而 Android Gradle Plugin 要求 JDK 17，且未配置完整 Android SDK，因此未在本机生成 APK；Android 构建由 GitHub Actions 的 `ubuntu-latest`（已配置 JDK 17、Android SDK 35）或本地 Android Studio/SDK 环境完成。
+当前 Linux 环境仍缺少 Wine，且默认 JDK 为 11、未配置完整 Android SDK，因此不能在本机完整复现 Windows exe 或 Android APK；本地可执行语法检查、冒烟测试、Capacitor 工程生成和资源同步。完整安装包/APK 以 GitHub Actions 或对应原生平台本地构建结果为准。
 
 ## 9. 数据与隐私
 
