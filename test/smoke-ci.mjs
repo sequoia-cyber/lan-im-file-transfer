@@ -1,1 +1,1 @@
-console.log('ci smoke ok');
+console.log('updated');
