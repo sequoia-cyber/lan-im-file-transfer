@@ -28,8 +28,11 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
         with:
-          api-level: 35
-          build-tools: 35.0.0
+          packages: |
+            tools
+            platform-tools
+            platforms;android-35
+            build-tools;35.0.0
       - name: Setup Gradle cache
         uses: gradle/actions/setup-gradle@v4
       - name: Install dependencies
@@ -61,8 +64,10 @@ jobs:
           path: |
             android/app/build/reports/**
             android/build/reports/**
+            android/app/build/outputs/**/*.apk
             android/app/src/main/AndroidManifest.xml
             android/app/src/main/res/xml/network_security_config.xml
+            *.log
           if-no-files-found: ignore
           retention-days: 7
       - name: Upload Android debug APK

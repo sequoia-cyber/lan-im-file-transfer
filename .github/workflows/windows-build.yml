@@ -31,7 +31,11 @@ jobs:
       - name: Run smoke test
         run: node test/smoke-ci.mjs
       - name: Build Windows NSIS installer
-        run: npm run dist:win:nsis
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          npm run dist:win:nsis -- --debug 2>&1 | Tee-Object -FilePath dist/nsis-build.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload NSIS installer
         if: success()
         uses: actions/upload-artifact@v4
@@ -42,7 +46,11 @@ jobs:
           retention-days: 30
       - name: Build Windows portable executable
         if: success()
-        run: npm run dist:win:portable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          npm run dist:win:portable -- --debug 2>&1 | Tee-Object -FilePath dist/portable-build.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload portable executable
         if: success()
         uses: actions/upload-artifact@v4
@@ -51,6 +59,17 @@ jobs:
           path: dist/LanChat-Portable-*.exe
           if-no-files-found: error
           retention-days: 30
+      - name: Show Windows build diagnostics
+        if: failure()
+        shell: pwsh
+        run: |
+          Get-ChildItem -Recurse dist -ErrorAction SilentlyContinue | Select-Object FullName, Length | Format-Table -AutoSize
+          foreach ($log in @('dist/nsis-build.log', 'dist/portable-build.log')) {
+            if (Test-Path $log) {
+              Write-Host "===== $log (tail) ====="
+              Get-Content $log -Tail 200 -ErrorAction SilentlyContinue
+            }
+          }
       - name: Upload Windows build diagnostics
         if: failure()
         uses: actions/upload-artifact@v4
@@ -58,7 +77,10 @@ jobs:
           name: LanChat-Windows-failure-${{ github.run_number }}
           path: |
             dist/**/*.yml
+            dist/**/*.yaml
+            dist/**/*.json
             dist/**/*.log
+            dist/**/*.txt
             dist/*.exe
           if-no-files-found: ignore
           retention-days: 7
