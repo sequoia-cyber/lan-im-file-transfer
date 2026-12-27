@@ -1,0 +1,74 @@
+{
+  "name": "lan-chat",
+  "version": "0.1.0",
+  "description": "去中心化局域网聊天、图片、语音与分块文件传输工具",
+  "type": "module",
+  "author": "LanChat contributors",
+  "license": "MIT",
+  "main": "electron/main.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node test/smoke.mjs",
+    "icons:generate": "node scripts/generate-icons.mjs",
+    "electron:dev": "electron .",
+    "cert:generate": "node scripts/generate-cert.mjs",
+    "dist:win": "npm run cert:generate && electron-builder --win nsis portable",
+    "dist:win:nsis": "npm run cert:generate && electron-builder --win nsis",
+    "dist:win:portable": "npm run cert:generate && electron-builder --win portable",
+    "cap:add:android": "cap add android",
+    "android:prepare": "node scripts/prepare-android.mjs",
+    "android:build:linux": "npm run cap:add:android && npm run android:prepare && cap sync android && cd android && ./gradlew assembleDebug"
+  },
+  "dependencies": {
+    "@capacitor/core": "^7.6.11"
+  },
+  "devDependencies": {
+    "@capacitor/android": "^7.6.11",
+    "@capacitor/cli": "^7.6.11",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
+    "sharp": "^0.34.5"
+  },
+  "build": {
+    "appId": "com.lanchat.desktop",
+    "productName": "局域网通信台",
+    "copyright": "Copyright © 2026 LanChat contributors",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "electron/**/*",
+      "src/**/*",
+      "public/**/*",
+      "build/**/*",
+      "package.json",
+      "README.md"
+    ],
+    "win": {
+      "icon": "build/icon.png",
+      "target": [
+        { "target": "nsis", "arch": ["x64"] },
+        { "target": "portable", "arch": ["x64"] }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowElevation": true,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "局域网通信台",
+      "uninstallDisplayName": "局域网通信台",
+      "deleteAppDataOnUninstall": false,
+      "artifactName": "LanChat-Setup-${version}.exe"
+    },
+    "portable": {
+      "artifactName": "LanChat-Portable-${version}.exe"
+    }
+  }
+}

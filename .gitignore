@@ -1,0 +1,14 @@
+node_modules/
+data/
+downloads/
+test/.tmp/
+dist/
+build/cert.pem
+build/key.pem
+build/openssl.cnf
+android/
+ios/
+.gradle/
+local.properties
+*.log
+.DS_Store
