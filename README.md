@@ -1,176 +1,416 @@
 # 局域网通信台（LanChat）
 
-一个零第三方运行时依赖的局域网聊天与文件传输工具：自动发现同一 WiFi 下的设备，支持文本、图片、语音、分块文件传输、断点续传、手动接收、响应式 Web UI、Windows 桌面壳和 Android 调试包构建配置。
+一个面向局域网的聊天、图片、语音和文件传输工具。核心网络能力由 Node.js 本地服务提供：UDP 自动发现、HTTPS 设备间通信、文本消息、原图图片、语音消息、任意文件分块传输、断点续传和手动/自动接收。
 
-> 本项目当前面向可信局域网与自用场景。HTTPS 使用首次启动自动生成的自签名证书；未做代码签名、公网部署或正式 Release 发布。
+当前版本包含：
 
-## 功能
+- Node.js 零运行时第三方依赖的局域网服务；
+- 响应式 Web 界面，支持手机浏览器和 PWA “添加到主屏幕”；
+- Windows Electron 桌面壳与 NSIS/portable 打包配置；
+- Android Capacitor 调试 APK 构建配置与 GitHub Actions；
+- iPhone Safari/PWA 使用说明。
 
-- UDP 广播/多播自动发现，也支持手动输入 IP 添加设备。
-- 设备间 HTTPS 通信，支持文本、图片、语音和任意文件。
-- 大文件按 4 MB 分块传输，支持重复分块幂等处理和中断后续传。
-- 接收方默认手动确认，可在设置中开启自动接收。
-- 图片/语音可在浏览器内预览和播放，文件可下载或打开。
-- 响应式 Web UI，适配手机浏览器、触摸操作、安全区和底部紧凑布局。
-- PWA manifest、图标、Service Worker 离线缓存，可在 iPhone Safari / Android Chrome 中“添加到主屏幕”。
-- Windows Electron 桌面壳：单实例锁、托盘、关闭最小化、端口占用提示、内置 Node 服务自动启动。
-- Android Capacitor 工程配置与 GitHub Actions debug APK 构建流程。
+> 本轮**不包含公网中继、NAT 穿透、公网测速调度、iOS 原生工程/IPA 签名**。手机端当前定位为连接电脑或主机节点的客户端；纯 WebView/PWA 不能直接运行完整 UDP/TCP 服务端。
 
-## 快速开始
+## 1. 架构与能力边界
 
-### 1. 启动服务
+### 1.1 运行形态
+
+浏览器和手机 WebView 无法直接监听 UDP 多播、原始 TCP 套接字或运行设备间 TLS 服务，因此本版本采用“主机运行 Node.js 服务 + 多端界面”的结构：
+
+```mermaid
+flow LR
+  subgraph 主机 A
+    UA[桌面 Web/Electron UI] <--> HA[Node 服务<br/>HTTP 127.0.0.1:53317 / HTTPS :53318]
+    HA --> DA[UDP 发现 :53317]
+    HA --> FA[文件分块与本地存储]
+  end
+
+  subgraph 手机/其他电脑
+    UB[iPhone Safari/PWA 或 Android Capacitor] <-->|HTTPS + SSE| HA
+  end
+
+  subgraph 主机 B
+    HB[Node 服务] <--> DB[UDP 发现]
+    HA <-->|HTTPS 分块传输 :53318| HB
+  end
+```
+
+- 本机浏览器：`http://127.0.0.1:53317`，仅绑定回环地址。
+- 局域网设备和手机：`https://<主机局域网IP>:53318`。
+- UDP 发现：多播 `224.0.0.167:53317`，并向各网卡广播地址发送公告。
+- 文件传输：发送方切成 4 MB 分块，逐块 PUT 到接收方；重复块幂等，中断后可续传。
+- 实时事件：服务端通过 SSE 推送设备、消息和传输状态。
+
+### 1.2 手机端真实边界
+
+| 平台 | 本轮交付 | 不能声称已实现的能力 |
+|---|---|---|
+| iPhone | Safari 响应式界面、PWA manifest/图标/离线缓存、“添加到主屏幕”、录音/相册/文件选择和通知降级说明 | 不能作为 UDP/TCP 节点自动发现其他设备；不能后台长期运行 Node 服务；本轮不产出 IPA |
+| Android | Capacitor 7 壳、权限配置、调试 APK CI 流程、系统录音/相册/通知权限申请 | WebView 内不能直接运行完整 Node.js UDP/TCP 服务；默认作为主机客户端，而不是独立局域网节点 |
+| Windows | Electron 壳、托盘、单实例锁、端口重试、NSIS/portable 配置和 CI | 未做代码签名，SmartScreen 会出现未签名提示 |
+
+若未来要让手机本身成为局域网节点，需要额外原生插件或独立 Flutter/原生实现，例如在 Android/iOS 原生层实现 UDP 发现、TCP/HTTPS 文件服务、前台服务和文件存储；这不属于本轮 Web/PWA + Capacitor 客户端范围。
+
+### 1.3 模块划分
+
+| 文件 | 职责 |
+|---|---|
+| `src/config.js` | 端口、目录、块大小、设备名等配置 |
+| `src/identity.js` | 设备 ID、名称和持久化 |
+| `src/store.js` | 消息、传输记录、设置的 JSON 持久化 |
+| `src/cert.js` | 首次启动生成包含本机 IP SAN 的自签名证书 |
+| `src/network.js` | 枚举 IPv4、子网掩码和广播地址 |
+| `src/discovery.js` | UDP 多播/广播公告、查询响应和发现事件 |
+| `src/transfers.js` | 文件邀约、确认、分块写入、组装和 SHA-256 校验 |
+| `src/server.js` | HTTP/HTTPS 路由、SSE、设备注册表和传输编排 |
+| `public/` | 响应式 Web UI、PWA manifest、Service Worker 和图标 |
+| `electron/main.js` | Windows 桌面壳、托盘、单实例锁、内置服务生命周期 |
+| `capacitor.config.json` | Android Capacitor 配置 |
+| `scripts/prepare-android.mjs` | 生成 Android 权限和网络安全配置 |
+| `.github/workflows/` | Windows exe 与 Android APK 的 CI 构建流程 |
+
+## 2. 协议摘要
+
+### UDP 发现
+
+公告报文示例：
+
+```json
+{
+  "type": "announce",
+  "v": 1,
+  "device": {
+    "id": "uuid",
+    "name": "Alice",
+    "port": 53318,
+    "addresses": ["192.168.1.10"],
+    "version": "0.1.0"
+  },
+  "sentAt": "2026-12-26T12:00:00.000Z"
+}
+```
+
+启动后立即公告，之后每 5 秒公告一次；收到查询时单播回复。自动发现失败时，可手动输入 `IP` 或 `IP:53318`，前端会自动补全 HTTPS 端口。
+
+### 主要 HTTP 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/health` | 健康检查 |
+| GET | `/api/info` | 设备身份、名称、HTTPS 端口和本机地址 |
+| GET | `/api/state` | 设备、消息、传输和设置快照 |
+| POST | `/api/devices/manual` | 手动连接设备 |
+| POST | `/api/messages` | 发送文本消息 |
+| POST | `/api/outgoing/prepare` | 创建发送方文件邀约 |
+| PUT | `/api/outgoing/:id/chunks/:index` | 上传文件分块 |
+| POST | `/api/files/offers` | 接收方创建文件邀约 |
+| PUT | `/api/files/:id/chunks/:index` | 接收方写入分块 |
+| POST | `/api/files/:id/accept` | 手动模式接受文件 |
+| POST | `/api/files/:id/decline` | 拒绝文件 |
+| GET | `/api/files/:id/content` | 下载或内联预览文件 |
+| POST | `/api/settings` | 修改自动保存和设备名称 |
+| GET | `/api/events` | SSE 实时状态流 |
+
+## 3. 源码运行
+
+### 3.1 环境要求
+
+- Node.js 20 或更高版本（开发验证使用 Node.js 22）；
+- OpenSSL 命令行工具，用于首次生成自签名证书；
+- Windows 防火墙允许 UDP `53317` 和 TCP `53318`。
 
 ```bash
+cd lan-chat
 npm install
 npm start
 ```
 
-Windows 也可双击 `start.bat`。启动后：
+启动后：
 
-- 本机界面：`http://127.0.0.1:53317`
-- 局域网 HTTPS 界面：`https://<本机局域网IP>:53318`
-- UDP 发现端口：`53317`
+- 本机浏览器：`http://127.0.0.1:53317`
+- 其他电脑或手机：`https://<主机局域网IP>:53318`
+- 首次访问 HTTPS 时会出现自签名证书警告，这是局域网自签名证书的预期现象。
 
-其他设备打开 `https://<主机IP>:53318`。首次访问会出现自签名证书警告，这是本地加密证书未被公共 CA 签发导致的；可在浏览器中选择“高级 → 继续访问”。Android WebView 已配置允许用户安装的 CA，但系统仍可能提示证书不受信任。
+### 3.2 环境变量
 
-### 2. Windows 防火墙
+| 变量 | 默认值 | 说明 |
+|---|---:|---|
+| `LAN_CHAT_PORT` | `53317` | 本地 HTTP UI 端口，同时作为默认 UDP 端口 |
+| `LAN_CHAT_TLS_PORT` | `53318` | 设备间 HTTPS 端口 |
+| `LAN_CHAT_UDP_PORT` | `53317` | UDP 发现端口 |
+| `LAN_CHAT_MULTICAST` | `224.0.0.167` | 多播地址 |
+| `LAN_CHAT_DEVICE_NAME` | 主机名 | 初始设备名称 |
+| `LAN_CHAT_DATA_DIR` | `./data` | 身份、消息、传输和证书目录 |
+| `LAN_CHAT_DOWNLOAD_DIR` | `./data/downloads` | 接收文件目录 |
+| `LAN_CHAT_AUTO_SAVE` | `false` | 是否自动接受并保存文件 |
+| `LAN_CHAT_CHUNK_SIZE` | `4194304` | 文件分块大小，单位字节 |
+| `LAN_CHAT_DISABLE_DISCOVERY` | `false` | 测试时关闭 UDP 发现 |
 
-首次在 Windows 上运行时，允许 Node.js 或“局域网通信台”通过专用网络防火墙。若未弹出提示，可在“Windows 安全中心 → 防火墙和网络保护 → 高级设置 → 入站规则”中放行：
+## 4. Windows 桌面版
 
-- TCP `53317`：本机 Web 界面。
-- TCP `53318`：设备间 HTTPS 与文件传输。
-- UDP `53317`：局域网设备发现。
+### 4.1 本地打包
 
-仅在可信家庭/办公 WiFi 下使用，不要把这些端口暴露到公网。
-
-### 3. 手机浏览器与 PWA
-
-iPhone 使用 Safari 打开主机的 `https://<IP>:53318`，点击分享 → “添加到主屏幕”。Android Chrome 可使用“添加到主屏幕”或“安装应用”。
-
-手机浏览器中的录音、相册、拍照和文件选择需要用户主动授权；若浏览器拒绝权限，请在系统设置中检查 Safari/Chrome 权限。iOS Safari 对后台运行、本地网络和 PWA 离线能力有系统限制；锁屏后 Web 页面可能被挂起，不能像原生应用一样持续运行 UDP/TCP 服务。
-
-### 4. 手机作为客户端，而不是节点
-
-当前 Android/iOS WebView 或 PWA 不能直接运行完整 Node.js UDP/TCP 服务端，因此手机端定位为连接电脑/主机节点的客户端。手机和电脑必须在同一 WiFi、同一网段，并能访问主机的 `53318` 端口。
-
-若未来要求手机也成为可被发现、可接收文件的节点，需要额外原生插件或独立 Flutter/原生实现，例如：
-
-- Android：`NsdManager`/`WifiManager` 多播锁、前台服务、原生 HTTP/TCP 服务。
-- iOS：`NetService`/`NWListener`、本地网络权限、后台模式和文件共享能力。
-
-本轮不声称已实现手机 P2P 节点能力。
-
-## Windows 桌面版
-
-### 本地构建
-
-需要 Windows 10/11、Node.js 20+ 和 npm：
+在 Windows 上执行：
 
 ```powershell
+cd lan-chat
 npm install
-npm run icons:generate
+npm test
 npm run dist:win
 ```
 
-产物位于 `dist/`：
+`dist:win` 直接调用 electron-builder；内置服务首次启动时会在 Electron `userData/data` 中生成自签名证书。若希望把证书预置进安装包，可先执行 `npm run cert:generate`，但这不是打包成功的必要条件。
 
-- `LanChat-Setup-0.1.0.exe`：NSIS 安装包，含开始菜单和卸载入口。
-- `LanChat-Portable-0.1.0.exe`：免安装便携版。
+预期产物：
 
-安装包未做代码签名，Windows SmartScreen 可能显示“未知发布者”。这是因为没有购买和配置代码签名证书；不要把未签名安装包分发到不可信环境。
+- `dist/LanChat-Setup-0.1.0.exe`：NSIS 安装包；
+- `dist/LanChat-Portable-0.1.0.exe`：免安装便携版；
+- `dist/win-unpacked/局域网通信台.exe`：未压缩的 Windows 程序目录。
 
-桌面版用户数据位于 Electron `userData/data`，接收文件默认保存到“下载/LanChat”。
+安装包支持：
 
-## Android APK
+- 中文产品名“局域网通信台”；
+- 开始菜单和桌面快捷方式；
+- 卸载入口；
+- 自定义应用图标；
+- 每用户安装，默认不要求管理员权限；
+- 安装目录可更改。
 
-### 本地构建
+Electron 主进程已处理：
 
-需要 JDK 17、Android SDK、Build-Tools 和 Platform-Tools：
+- 单实例锁：重复启动时聚焦已有窗口；
+- 关闭窗口时最小化到托盘；
+- 托盘菜单显示/退出；
+- 默认端口被占用时向后重试 10 次；
+- 启动失败弹窗；
+- 退出时停止内置 Node 服务；
+- 用户数据放在 Electron `userData/data`；
+- 接收文件默认放在系统“下载/LanChat”目录。
+
+### 4.2 Windows 防火墙与权限
+
+首次运行时，Windows 可能弹出防火墙提示。需要允许：
+
+- UDP `53317`：局域网设备发现；
+- TCP `53318`：设备间 HTTPS、消息和文件传输。
+
+如果只在本机使用，可只允许专用网络；如果需要手机或其他电脑访问，应允许专用网络入站规则。
+
+### 4.3 未签名提示
+
+当前没有代码签名证书，因此：
+
+- 安装包和便携版均**未做代码签名**；
+- Windows SmartScreen 可能显示“Windows 已保护你的电脑”；
+- 可点击“更多信息”→“仍要运行”；
+- 这不是已经完成可信签名的正式发布包。
+
+如需消除 SmartScreen，需要后续购买并配置 Windows 代码签名证书，或使用受信任的签名服务；本轮未获得授权，不会执行签名或公开发布。
+
+### 4.4 常见问题
+
+1. **手机/其他电脑打不开页面**  
+   确认与主机在同一 WiFi/子网，使用 `https://主机IP:53318`，并在防火墙中放行 TCP `53318`。
+
+2. **看不到其他设备**  
+   检查 UDP `53317` 是否被防火墙拦截；关闭 VPN、AP 隔离或访客网络；也可手动输入对方 IP。
+
+3. **端口被占用**  
+   Electron 会自动尝试后续端口；若仍失败，可设置 `LAN_CHAT_PORT` 和 `LAN_CHAT_TLS_PORT` 后重试。
+
+4. **文件保存在哪里**  
+   桌面版默认在“下载/LanChat”；源码运行时默认在 `data/downloads`。
+
+5. **证书警告是什么**  
+   服务使用首次生成的自签名证书。局域网内可继续访问，但它不代表公网可信身份；不要把该服务直接暴露到公网。
+
+## 5. iPhone Safari / PWA
+
+本轮不做 iOS 原生工程、签名或 IPA。iPhone 端通过 Safari 使用响应式 Web 界面，并支持“添加到主屏幕”。
+
+### 5.1 使用步骤
+
+1. 在 Windows 或另一台主机上启动 LanChat 服务。
+2. iPhone 连接同一 WiFi，打开：
+
+   ```text
+   https://<主机局域网IP>:53318
+   ```
+
+3. 首次访问时信任自签名证书：
+   - 点击“高级”；
+   - 选择“继续访问”；
+   - 若 Safari 不允许直接继续，需要在主机上使用受信任证书，或把主机证书安装到 iPhone 并信任。
+4. 点击 Safari 底部“分享”→“添加到主屏幕”。
+5. 从主屏幕图标启动后，界面以独立 PWA 形式显示，包含主题色、图标和离线 app shell 缓存。
+
+### 5.2 已适配的移动端体验
+
+- 安全区 `env(safe-area-inset-*)` 适配刘海屏和底部手势条；
+- 触摸目标至少 44 px；
+- 底部输入区和紧凑设备列表；
+- 录音按钮、相册/拍照/文件选择；
+- 图片预览、语音内联播放和 `playsinline`；
+- PWA manifest、192/512/maskable 图标、Apple touch icon；
+- Service Worker 缓存 app shell；API 请求不缓存；
+- 页面隐藏时，若已授予通知权限，新消息可显示系统通知；
+- 不支持通知或后台运行时，界面会保留在线 SSE 连接和手动刷新降级。
+
+### 5.3 iOS 限制
+
+- Safari/PWA 不能在后台持续运行 Node.js UDP/TCP 服务；手机本身不是自动发现节点。
+- iOS 本地网络访问、局域网权限和后台刷新策略由系统控制；企业/学校网络或 AP 隔离可能阻止设备互访。
+- 自签名 HTTPS 证书在 iOS 上的信任策略比桌面浏览器更严格；生产使用建议配置受信任证书或设备证书管理方案。
+- 录音、相册、通知等权限需用户在系统弹窗中授权；拒绝后可在 iOS“设置 → Safari”中调整。
+- 本轮没有生成 IPA，也没有配置 Apple Developer 账号、描述文件或 App Store 发布。
+
+## 6. Android Capacitor 客户端
+
+### 6.1 构建配置
+
+Android 端使用 Capacitor 7，`webDir` 指向 `public`。执行：
 
 ```bash
 npm install
-npm run icons:generate
-npm run mobile:add:android
+npx cap add android
 node scripts/prepare-android.mjs
 npx cap sync android
 cd android
 ./gradlew assembleDebug
 ```
 
-Debug APK 路径：
+Windows 本地构建 Android 时，最后一步可使用：
+
+```powershell
+cd android
+.\gradlew.bat assembleDebug
+```
+
+调试 APK 输出位置：
 
 ```text
 android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-该 APK 使用 Android debug 签名，仅适合测试和内网分发；不是正式发布签名包。
+`scripts/prepare-android.mjs` 会补齐：
 
-## GitHub Actions
+- `INTERNET`；
+- `RECORD_AUDIO`；
+- `CAMERA`；
+- `READ_MEDIA_IMAGES` / `READ_MEDIA_VIDEO`；
+- `POST_NOTIFICATIONS`；
+- 允许用户安装的 CA 证书进入信任锚的网络安全配置。
 
-仓库包含两个工作流：
+### 6.2 Android 使用说明
 
-- `.github/workflows/windows-build.yml`：在 `windows-latest` 上安装依赖、生成图标、运行冒烟测试、执行 electron-builder，并上传 NSIS 与 portable 产物。
-- `.github/workflows/android-build.yml`：在 `ubuntu-latest` 上安装依赖、生成图标、运行冒烟测试、添加 Capacitor Android 工程、执行 Gradle 构建并上传 debug APK。
+1. 安装 CI 生成的 debug APK，或在 Android Studio 中运行。
+2. 手机与主机连接同一 WiFi。
+3. 在设置中填写主机地址：
 
-两者均在 `push` 到 `main` 和手动 `workflow_dispatch` 时触发，产物保留 30 天。
+   ```text
+   https://<主机局域网IP>:53318
+   ```
 
-查看 Actions：
+4. 首次连接自签名主机时：
+   - 可通过 Android 系统证书安装入口安装主机 `cert.pem`；
+   - 或使用由受信任 CA 签发的证书；
+   - 仅靠 Capacitor WebView 不会自动绕过所有证书错误。
+5. 录音、相册、通知权限在首次使用时申请；拒绝后可在系统应用设置中开启。
 
-```text
-https://github.com/sequoia-cyber/lan-im-file-transfer/actions
-```
+当前 debug APK 使用 Android 调试密钥签名，可用于测试安装，但不是正式发布签名。
 
-如果 Linux 本地缺少 Wine、Android SDK 或 JDK 17，无法在当前环境生成 Windows/Android 产物；以 GitHub Actions 或对应系统本地构建结果为准。工作流失败时，应先查看失败步骤日志，再修复并重跑。
+## 7. GitHub Actions 构建产物
 
-## iPhone 边界
+仓库已提供两个 workflow：
 
-本轮 iOS 交付范围仅为：
+- `.github/workflows/windows-build.yml`
+  - 运行在 `windows-latest`；
+  - 执行 `npm install`、图标生成、语法检查、紧凑冒烟测试、NSIS 构建和 portable 构建；
+  - 分别上传 `dist/LanChat-Setup-*.exe` 为 `LanChat-NSIS-<run_number>`、`dist/LanChat-Portable-*.exe` 为 `LanChat-Portable-<run_number>` artifact；失败时上传构建诊断 artifact。
+- `.github/workflows/android-build.yml`
+  - 运行在 `ubuntu-latest`；
+  - 配置 Node 22、JDK 17、Android SDK 35 和 Gradle 缓存；
+  - 执行语法检查、紧凑冒烟测试、`cap add android`、权限准备、`cap sync` 和 `:app:assembleDebug`；
+  - 上传 `android/app/build/outputs/apk/debug/app-debug.apk` 为 `LanChat-Android-debug-<run_number>` artifact。
 
-- iPhone Safari 响应式布局、安全区、触摸目标和底部导航。
-- PWA manifest、图标、Service Worker 离线缓存和“添加到主屏幕”。
-- 录音、相册、拍照、文件选择权限提示。
-- HTTPS 自签名证书信任说明。
-- iOS 本地网络/局域网访问限制说明。
+在 GitHub 仓库的 **Actions** 页面选择对应 workflow，或推送 `main` 分支即可触发。Windows 分别上传 NSIS 安装包和 portable 可执行文件，Android 上传 debug APK；Artifact 保留 30 天，具体以仓库设置为准。
 
-本轮不包含 iOS 原生工程、IPA、代码签名、macOS 构建工作流或 Apple Developer 账号配置。未来原生 App 需要 Mac、Xcode、Apple Developer 账号、Bundle ID、签名证书和描述文件。
+## 8. 已执行的验证
 
-## 常见问题
+### 8.1 自动化测试
 
-### 手机找不到电脑
-
-1. 确认手机和电脑连接同一 WiFi，且没有开启 AP 隔离/客户端隔离。
-2. 在电脑防火墙中放行 TCP `53317`、TCP `53318` 和 UDP `53317`。
-3. 在手机浏览器手动输入 `https://<电脑局域网IP>:53318`。
-4. 确认电脑没有使用 VPN、代理或多网卡导致地址不一致。
-
-### 浏览器提示证书不受信任
-
-这是自签名证书的正常提示。本地自用可选择继续访问；Android 可安装主机生成的 `cert.pem`，但企业策略或较新系统可能限制用户证书。生产部署应使用受信任 CA 签发的证书。
-
-### 手机不能接收文件
-
-当前手机端是客户端，文件由电脑主机发送到手机浏览器；手机浏览器可能限制后台下载、存储空间和大文件。若需要手机作为接收节点，需要后续原生实现。
-
-### Windows 安装包被 SmartScreen 拦截
-
-未签名安装包会出现“未知发布者”。仅在确认来源可信时选择“仍要运行”。正式分发前需要代码签名证书。
-
-### 端口被占用
-
-默认端口为 `53317`、`53318`、UDP `53317`。可通过环境变量修改：
-
-```bash
-LAN_CHAT_PORT=53317 LAN_CHAT_TLS_PORT=53318 npm start
-```
-
-## 测试
+已重新执行：
 
 ```bash
 npm test
 ```
 
-冒烟测试覆盖文本消息、文件分块、手动确认、断点续传和 SHA-256 一致性。
+结果：
 
-## 许可证
+```text
+smoke test passed: 文本、文件分块、手动确认、断点续传、SHA-256 一致性均通过
+```
 
-本项目仅用于学习和可信内网工具场景。未包含代码签名、正式 Release、公网服务或外部发布。
+覆盖：
+
+- 设备信息和手动 IP 连接；
+- 文本消息投递；
+- 200 KB 文件按 64 KB 分块传输；
+- 手动接受后完成传输；
+- 接收文件 SHA-256 与源文件一致；
+- 断点续传和重复分块幂等。
+
+### 8.2 桌面与移动端配置验证
+
+当前 Linux 环境已实际完成：
+
+- JavaScript/JSON 语法检查通过；
+- `npm install` 成功；
+- `npx cap add android` 成功生成 Android 工程；
+- `node scripts/prepare-android.mjs` 成功补齐权限和网络安全配置；
+- `npx cap sync android` 成功同步 Web 资源；
+- Windows 打包过程中成功生成 `dist/win-unpacked/局域网通信台.exe`（PE32+ x64）和 NSIS 中间包。
+
+当前 Linux 环境缺少 Wine，NSIS 安装包和 portable 目标在打包末尾失败：
+
+```text
+wine process failed ENOENT
+```
+
+因此**不能把 Linux 上的 `dist/LanChat-Setup-0.1.0.exe` 视为完整可分发安装包**；该文件是失败过程中的残留产物。完整 NSIS/portable exe 应在 Windows runner、Windows 本机或安装 Wine 的 Linux 环境中生成。
+
+当前 Linux 环境默认使用 JDK 11，而 Android Gradle Plugin 要求 JDK 17，且未配置完整 Android SDK，因此未在本机生成 APK；Android 构建由 GitHub Actions 的 `ubuntu-latest`（已配置 JDK 17、Android SDK 35）或本地 Android Studio/SDK 环境完成。
+
+## 9. 数据与隐私
+
+默认数据目录：
+
+```text
+data/
+├── device.json
+├── messages.json
+├── transfers.json
+├── settings.json
+├── cert.pem / key.pem
+└── downloads/
+    ├── partial/
+    └── outgoing/
+```
+
+Windows Electron 版使用 Electron `userData/data`，接收文件默认在“下载/LanChat”。消息和文件只在局域网设备之间传输，不经过内置中心服务器。
+
+当前安全边界：
+
+- 设备间使用 TLS，但证书为自签名，尚未做证书指纹锁定或配对校验；
+- 本地 HTTP 仅绑定回环地址，局域网访问走 HTTPS；
+- 接口默认信任同一局域网内设备，不适合直接暴露公网；
+- 未做代码签名、发布签名或公网部署。
+
+## 10. 后续演进
+
+1. 手机原生节点：Android 前台服务、UDP 发现、HTTPS 文件服务和系统分享。
+2. 设备配对码、证书指纹钉扎、消息端到端加密和文件校验增强。
+3. 可选 WebSocket 中继、NAT 穿透、公网连通性测速和阈值可配置调度。
+4. 语音格式选择、波形展示、后台播放和传输历史搜索。
+5. 正式 Windows/Android 代码签名、版本发布和自动更新。
