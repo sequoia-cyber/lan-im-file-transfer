@@ -15,9 +15,9 @@
     "icons:generate": "node scripts/generate-icons.mjs",
     "electron:dev": "electron .",
     "cert:generate": "node scripts/generate-cert.mjs",
-    "dist:win": "electron-builder --win nsis portable",
-    "dist:win:nsis": "electron-builder --win nsis",
-    "dist:win:portable": "electron-builder --win portable",
+    "dist:win": "electron-builder --win nsis portable --publish never",
+    "dist:win:nsis": "electron-builder --win nsis --publish never",
+    "dist:win:portable": "electron-builder --win portable --publish never",
     "cap:add:android": "cap add android",
     "android:prepare": "node scripts/prepare-android.mjs",
     "android:build:linux": "npm run cap:add:android && npm run android:prepare && cap sync android && cd android && ./gradlew assembleDebug"
@@ -51,8 +51,18 @@
     "win": {
       "icon": "build/icon.png",
       "target": [
-        { "target": "nsis", "arch": ["x64"] },
-        { "target": "portable", "arch": ["x64"] }
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
       ]
     },
     "nsis": {

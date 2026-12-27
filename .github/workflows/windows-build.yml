@@ -34,7 +34,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          npm run dist:win:nsis -- --debug 2>&1 | Tee-Object -FilePath dist/nsis-build.log
+          npm run dist:win:nsis 2>&1 | Tee-Object -FilePath dist/nsis-build.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload NSIS installer
         if: success()
@@ -49,7 +49,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          npm run dist:win:portable -- --debug 2>&1 | Tee-Object -FilePath dist/portable-build.log
+          npm run dist:win:portable 2>&1 | Tee-Object -FilePath dist/portable-build.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload portable executable
         if: success()
