@@ -13,7 +13,9 @@ export function loadConfig(env = process.env) {
   return {
     root,
     host: env.LAN_CHAT_HOST || '0.0.0.0',
+    // 本地浏览器使用的 HTTP 端口；UDP 发现也复用该端口（UDP/TCP 互不冲突）。
     port: Number(env.LAN_CHAT_PORT || 53317),
+    // 设备间 HTTPS 端口。
     tlsPort: Number(env.LAN_CHAT_TLS_PORT || 53318),
     udpPort: Number(env.LAN_CHAT_UDP_PORT || env.LAN_CHAT_PORT || 53317),
     multicast: env.LAN_CHAT_MULTICAST || '224.0.0.167',
