@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 
-const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const svg = fs.readFileSync(path.join(root, 'build', 'icon.svg'));
 
 const targets = [
@@ -21,7 +22,10 @@ for (const target of targets) {
   if (target.maskable) {
     image = image.resize(target.size, target.size, { fit: 'cover' });
   } else {
-    image = image.resize(target.size, target.size, { fit: 'contain', background: { r: 22, g: 119, b: 255, alpha: 1 } });
+    image = image.resize(target.size, target.size, {
+      fit: 'contain',
+      background: { r: 22, g: 119, b: 255, alpha: 1 },
+    });
   }
   await image.png().toFile(output);
   console.log(`generated ${target.file}`);
