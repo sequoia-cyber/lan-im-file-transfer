@@ -19,7 +19,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
       - name: Install dependencies
         run: npm install
       - name: Generate icons
@@ -30,8 +30,8 @@ jobs:
         run: node -e "const fs=require('fs');const b=fs.readFileSync('test/smoke-ci.b64','utf8').trim();fs.writeFileSync('test/smoke-ci.mjs',Buffer.from(b,'base64'));"
       - name: Run smoke test
         run: node test/smoke-ci.mjs
-      - name: Build Windows NSIS and portable executables
-        run: npm run dist:win
+      - name: Build Windows NSIS installer
+        run: npm run dist:win:nsis
       - name: Upload NSIS installer
         if: success()
         uses: actions/upload-artifact@v4
@@ -40,6 +40,9 @@ jobs:
           path: dist/LanChat-Setup-*.exe
           if-no-files-found: error
           retention-days: 30
+      - name: Build Windows portable executable
+        if: success()
+        run: npm run dist:win:portable
       - name: Upload portable executable
         if: success()
         uses: actions/upload-artifact@v4
@@ -48,3 +51,14 @@ jobs:
           path: dist/LanChat-Portable-*.exe
           if-no-files-found: error
           retention-days: 30
+      - name: Upload Windows build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LanChat-Windows-failure-${{ github.run_number }}
+          path: |
+            dist/**/*.yml
+            dist/**/*.log
+            dist/*.exe
+          if-no-files-found: ignore
+          retention-days: 7
