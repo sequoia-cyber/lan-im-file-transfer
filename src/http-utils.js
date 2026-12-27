@@ -70,7 +70,7 @@ export function httpsRequest(baseUrl, method, requestPath, {
       path: `${url.pathname}${url.search}`,
       method,
       headers: reqHeaders,
-      rejectUnauthorized: false,
+      rejectUnauthorized: false, // 局域网自签名证书；设备身份与网络信任在后续版本加强。
       timeout: timeoutMs,
     }, (res) => {
       const chunks = [];
