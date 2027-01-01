@@ -1,9 +1,10 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export function loadConfig(env = process.env) {
-  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const dataDir = path.resolve(env.LAN_CHAT_DATA_DIR || path.join(root, 'data'));
   const downloadDir = path.resolve(env.LAN_CHAT_DOWNLOAD_DIR || path.join(dataDir, 'downloads'));
 
