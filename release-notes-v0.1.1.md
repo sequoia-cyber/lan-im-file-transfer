@@ -5,10 +5,11 @@
 ## 修复内容
 
 - 使用 `fileURLToPath(import.meta.url)` 解析源码根目录，正确处理 `Program Files`、`Document Files` 等含空格路径。
+- 同步修复 `scripts/prepare-android.mjs` 中同类 URL 路径解析。
 - 新增含空格目录的路径回归测试：
   - `npm run test:paths`
-- Windows 与 Android CI 均会执行该回归测试。
-- 运行时版本与广播版本同步为 `0.1.1`。
+- Windows 与 Android Release CI 均会执行该回归测试。
+- 安装包与 Release 资产版本号为 `0.1.1`。
 
 ## 临时绕行方案
 
