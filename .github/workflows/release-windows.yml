@@ -1,0 +1,48 @@
+name: Release Windows
+
+permissions:
+  contents: write
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install dependencies
+        run: npm install
+      - name: Generate icons
+        run: npm run icons:generate
+      - name: Syntax check
+        run: node --check src/server.js
+      - name: Decode CI smoke test
+        run: node -e "const fs=require('fs');const b=fs.readFileSync('test/smoke-ci.b64','utf8').trim();fs.writeFileSync('test/smoke-ci.mjs',Buffer.from(b,'base64'));"
+      - name: Run smoke test
+        run: node test/smoke-ci.mjs
+      - name: Run space-containing path regression test
+        run: npm run test:paths
+      - name: Build NSIS installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          npm run dist:win:nsis
+      - name: Build portable executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          npm run dist:win:portable
+      - name: Publish Windows release assets
+        if: github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: pwsh -File scripts/publish-windows-release.ps1
